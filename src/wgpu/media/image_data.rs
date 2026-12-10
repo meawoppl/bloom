@@ -26,8 +26,8 @@ use bytemuck::cast_slice;
 use dds::{ColorFormat, Decoder as DdsDecoder, ImageViewMut};
 use dicom_object::open_file as dicom_open_file;
 use dicom_pixeldata::PixelDecoder;
-use fitsrs::hdu::data::image::Pixels;
-use fitsrs::{Fits, HDU};
+use fitsio_pure::hdu::parse_fits;
+use fitsio_pure::image::{image_dimensions, read_image_physical_f32};
 use icns::{IconFamily, PixelFormat as IcnsPixelFormat};
 use image::{
     AnimationDecoder, ColorType, ImageDecoder, ImageError, ImageReader, codecs::hdr::HdrDecoder,
@@ -706,22 +706,22 @@ impl ImageData {
     }
 
     pub fn load_fits(path: &Path) -> Result<Self, ImageError> {
-        let file = File::open(path).map_err(ImageError::IoError)?;
-        let mut hdu_list = Fits::from_reader(BufReader::new(file));
+        let bytes = std::fs::read(path).map_err(ImageError::IoError)?;
+        let fits = parse_fits(&bytes).map_err(|e| ImageError::IoError(Error::other(e)))?;
 
-        let hdu = hdu_list
-            .next()
-            .ok_or_else(|| ImageError::IoError(Error::other("FITS file has no HDUs")))?
-            .map_err(|e| ImageError::IoError(Error::other(e)))?;
+        // The first HDU holding pixels: tile-compressed files keep the image
+        // in an extension behind an empty primary.
+        let (hdu, naxis) = fits
+            .iter()
+            .find_map(|hdu| {
+                image_dimensions(hdu)
+                    .ok()
+                    .filter(|naxis| !naxis.is_empty())
+                    .map(|naxis| (hdu, naxis))
+            })
+            .ok_or_else(|| ImageError::IoError(Error::other("FITS file has no image")))?;
 
-        let HDU::Primary(primary) = hdu else {
-            return Err(ImageError::IoError(Error::other(
-                "FITS primary HDU is not an image",
-            )));
-        };
-
-        let naxis = primary.get_header().get_xtension().get_naxis();
-        let (width, height) = match naxis {
+        let (width, height) = match naxis.as_slice() {
             [w, h] | [w, h, _] => (*w as u32, *h as u32),
             _ => {
                 return Err(ImageError::IoError(Error::other(
@@ -730,15 +730,9 @@ impl ImageData {
             }
         };
 
-        let image_data = hdu_list.get_data(&primary);
-        let floats: Vec<f32> = match image_data.pixels() {
-            Pixels::I16(it) => it.map(|v| v as f32).collect(),
-            Pixels::I32(it) => it.map(|v| v as f32).collect(),
-            Pixels::I64(it) => it.map(|v| v as f32).collect(),
-            Pixels::F32(it) => it.collect(),
-            Pixels::F64(it) => it.map(|v| v as f32).collect(),
-            Pixels::U8(it) => it.map(|v| v as f32).collect(),
-        };
+        // Physical values: BSCALE/BZERO applied, BLANK pixels as NaN.
+        let floats = read_image_physical_f32(&bytes, hdu)
+            .map_err(|e| ImageError::IoError(Error::other(e)))?;
 
         let plane_len = (width * height) as usize;
         let floats = &floats[..plane_len.min(floats.len())];
@@ -750,7 +744,9 @@ impl ImageData {
                 max = max.max(v);
             }
         }
-        let range = (max - min).max(1e-10);
+        // Physical values can span far less than 1e-10 (a BSCALE of 1e-16 is
+        // valid), so only a flat image needs a stand-in range.
+        let range = if max > min { max - min } else { 1.0 };
 
         let mut pixels = Vec::with_capacity(plane_len * 4);
         for &v in floats {
